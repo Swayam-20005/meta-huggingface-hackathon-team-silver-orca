@@ -97,6 +97,7 @@ class ClinicalNoteScribeEnv:
         self._step_count: int = 0
         self._done: bool = True
         self._current_draft: str | None = None
+        self._draft_soap: SOAPNote | None = None
         self._errors_so_far: list[str] = []
         self._last_reward: Reward | None = None
         self._last_observation: Observation | None = None
@@ -141,6 +142,7 @@ class ClinicalNoteScribeEnv:
         self._step_count = 0
         self._done = False
         self._current_draft = None
+        self._draft_soap = None
         self._errors_so_far = []
         self._last_reward = None
 
@@ -253,16 +255,17 @@ class ClinicalNoteScribeEnv:
                 info={"error": error},
             )
 
+        self._draft_soap = action.soap_note
         self._current_draft = _soap_to_text(action.soap_note)
         self._done = True
 
         # Attempt to grade via the task-specific grader
         grader = GRADER_REGISTRY.get(self._task_id)
         if grader is None:
-            info["warning"] = "No grader registered; returning default reward."
+            info["warning"] = "No grader registered; returning zero score."
             return compute_reward(
                 action,
-                grader_score=0.5,
+                grader_score=0.0,
                 step_count=self._step_count,
                 errors_so_far=self._errors_so_far,
                 done=True,
@@ -279,8 +282,8 @@ class ClinicalNoteScribeEnv:
             )
             info["grader_signals"] = raw_signals
         except NotImplementedError:
-            info["warning"] = "Grader not yet implemented; returning placeholder."
-            grader_score = 0.5
+            info["warning"] = "Grader not yet implemented; returning zero score."
+            grader_score = 0.0
 
         return compute_reward(
             action,
@@ -339,28 +342,43 @@ class ClinicalNoteScribeEnv:
                 info={"error": error},
             )
 
-        # If there is an existing draft, patch the requested section
-        if self._current_draft:
-            lines = self._current_draft.split("\n")
-            prefix = f"{action.section}: "
-            patched = False
-            for i, line in enumerate(lines):
-                if line.startswith(prefix):
-                    lines[i] = f"{prefix}{action.revision_text}"
-                    patched = True
-                    break
-            if patched:
-                self._current_draft = "\n".join(lines)
-            else:
-                self._current_draft += f"\n{prefix}{action.revision_text}"
+        # Map section letter to SOAPNote field name
+        section_map = {"S": "subjective", "O": "objective", "A": "assessment", "P": "plan"}
+        field_name = section_map.get(action.section)
+
+        if self._draft_soap is not None and field_name:
+            # Patch the structured SOAPNote directly
+            updated_data = self._draft_soap.model_dump()
+            updated_data[field_name] = action.revision_text
+            self._draft_soap = SOAPNote(**updated_data)
+            self._current_draft = _soap_to_text(self._draft_soap)
+        elif self._current_draft and field_name:
+            # Fallback: build a SOAPNote from the revision
+            self._draft_soap = SOAPNote(
+                subjective=action.revision_text if action.section == "S" else "",
+                objective=action.revision_text if action.section == "O" else "",
+                assessment=action.revision_text if action.section == "A" else "",
+                plan=action.revision_text if action.section == "P" else "",
+            )
+            self._current_draft = _soap_to_text(self._draft_soap)
         else:
-            self._current_draft = f"{action.section}: {action.revision_text}"
+            # No prior draft at all — create one from this revision
+            self._draft_soap = SOAPNote(
+                subjective=action.revision_text if action.section == "S" else "",
+                objective=action.revision_text if action.section == "O" else "",
+                assessment=action.revision_text if action.section == "A" else "",
+                plan=action.revision_text if action.section == "P" else "",
+            )
+            self._current_draft = _soap_to_text(self._draft_soap)
 
         info["revised_section"] = action.section
 
+        # Build a synthetic action with the full draft soap for proper reward evaluation
+        eval_action = Action(action_type="submit_note", soap_note=self._draft_soap) if self._draft_soap else action
+
         # Revision steps earn no grader_score; deductions still apply
         return compute_reward(
-            action,
+            eval_action,
             grader_score=0.0,
             step_count=self._step_count,
             errors_so_far=self._errors_so_far,

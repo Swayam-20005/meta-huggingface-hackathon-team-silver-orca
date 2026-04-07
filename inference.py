@@ -119,6 +119,8 @@ def log_start(task: str, env: str, model: str) -> None:
 
 def log_step(step: int, action: str, reward: float, done: bool, error: Optional[str]) -> None:
     error_val = error if error else "null"
+    if error_val != "null":
+        error_val = error_val.replace("\n", " ").replace("\r", " ")
     done_val = str(done).lower()
     print(
         f"[STEP] step={step} action={action} reward={reward:.2f} done={done_val} error={error_val}",
@@ -152,8 +154,12 @@ def _parse_json(raw: str) -> dict[str, Any]:
     """Parse the model's raw text output into a dict, tolerating markdown fences."""
     cleaned = raw.strip()
     if cleaned.startswith("```"):
-        first_newline = cleaned.index("\n")
-        cleaned = cleaned[first_newline + 1:]
+        if "\n" in cleaned:
+            first_newline = cleaned.index("\n")
+            cleaned = cleaned[first_newline + 1:]
+        else:
+            # Fence-only string with no content inside
+            cleaned = ""
     if cleaned.endswith("```"):
         cleaned = cleaned[:-3]
     cleaned = cleaned.strip()
